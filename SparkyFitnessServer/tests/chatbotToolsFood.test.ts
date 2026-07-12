@@ -40,6 +40,7 @@ vi.mock('../services/mealService', () => ({
     searchMeals: vi.fn(),
     getMealById: vi.fn(),
     createMealFromDiaryEntries: vi.fn(),
+    createMeal: vi.fn(),
   },
 }));
 vi.mock('../services/preferenceService', () => ({
@@ -1499,7 +1500,7 @@ describe('save_as_meal_template', () => {
     );
   });
 
-  it('surfaces an empty slot as a DB error (message lacks "not found")', async () => {
+  it('surfaces an empty slot as a validation error, not a generic DB error', async () => {
     vi.mocked(mealService.createMealFromDiaryEntries).mockRejectedValue(
       new Error('No food entries found for lunch on 2026-06-10.')
     );
@@ -1514,7 +1515,70 @@ describe('save_as_meal_template', () => {
       opts
     );
 
-    expect(result).toBe(DB_ERROR_TEXT);
+    expect(result).toBe(
+      'Error [VALIDATION]: No food entries found for lunch on 2026-06-10.'
+    );
+  });
+});
+
+describe('create_meal_template', () => {
+  it('builds a meal template directly from a list of foods, no diary entries required', async () => {
+    vi.mocked(foodRepository.getFoodsWithPagination).mockResolvedValue([
+      eggsRow,
+    ]);
+    vi.mocked(mealService.createMeal).mockResolvedValue({
+      id: MEAL_ID,
+      name: 'Egg Combo',
+    });
+    vi.mocked(mealService.getMealById).mockResolvedValue({
+      id: MEAL_ID,
+      name: 'Egg Combo',
+      foods: [{}],
+    });
+
+    const result = await tools.sparky_manage_food.execute!(
+      {
+        action: 'create_meal_template',
+        meal_name: 'Egg Combo',
+        foods: [{ food_name: 'Eggs', quantity: 2, unit: 'serving' }],
+      },
+      opts
+    );
+
+    expect(result).toBe(
+      '✅ Meal template "Egg Combo" created with 1 food items.'
+    );
+    expect(mealService.createMeal).toHaveBeenCalledWith('user-1', {
+      name: 'Egg Combo',
+      description: null,
+      foods: [
+        {
+          food_id: FOOD_ID,
+          variant_id: VARIANT_ID,
+          quantity: 2,
+          unit: 'serving',
+        },
+      ],
+    });
+    expect(foodEntryService.getFoodEntriesByDate).not.toHaveBeenCalled();
+  });
+
+  it('reports which food item could not be resolved', async () => {
+    vi.mocked(foodRepository.getFoodsWithPagination).mockResolvedValue([]);
+
+    const result = await tools.sparky_manage_food.execute!(
+      {
+        action: 'create_meal_template',
+        meal_name: 'Egg Combo',
+        foods: [{ food_name: 'Unicorn Steak', quantity: 1, unit: 'serving' }],
+      },
+      opts
+    );
+
+    expect(result).toBe(
+      'Error [VALIDATION]: Food "Unicorn Steak" not found. Create it first using create_food action.'
+    );
+    expect(mealService.createMeal).not.toHaveBeenCalled();
   });
 });
 

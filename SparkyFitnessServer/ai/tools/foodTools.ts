@@ -48,6 +48,7 @@ const VALID_ACTIONS = [
   'update_food_variant',
   'copy_from_yesterday',
   'save_as_meal_template',
+  'create_meal_template',
   'log_water',
   'get_nutritional_summary',
   'get_water_history',
@@ -397,6 +398,42 @@ async function findFoodByExactName(userId: string, name: string) {
   );
 }
 
+// Shared food+variant resolution: resolves a food by food_id, or falls back
+// to an exact (case-insensitive) name match; resolves variant_id, or falls
+// back to the food's default variant. Used by log_food and
+// create_meal_template.
+async function resolveFoodAndVariant(
+  userId: string,
+  item: { food_name?: string; food_id?: string; variant_id?: string }
+): Promise<
+  | {
+      foodId: string;
+      variantId?: string;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      foodRow?: any;
+    }
+  | { error: string }
+> {
+  let foodId = item.food_id;
+  let variantId = item.variant_id;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let foodRow: any;
+  if (!foodId) {
+    foodRow = await findFoodByExactName(userId, item.food_name!);
+    if (!foodRow) {
+      return {
+        error: `Food "${item.food_name}" not found. Create it first using create_food action.`,
+      };
+    }
+    foodId = foodRow.id;
+  }
+  if (!variantId) {
+    const food = foodRow ?? (await foodRepository.getFoodById(foodId, userId));
+    variantId = food?.default_variant?.id;
+  }
+  return { foodId: foodId as string, variantId, foodRow };
+}
+
 // Per-day nutrition totals with the user's energy-unit conversion applied —
 // MCP's getNutritionalSummary row shape (fiber/sugar aliases included).
 // Shared with the report tools.
@@ -633,7 +670,8 @@ Actions:
 - update_entry(entry_id, entry_type, quantity, unit)
 - update_food_variant(food_id?|variant_id?, serving_size?, serving_unit?, calories?, protein?, carbs?, fat?, saturated_fat?, fiber?, sugar?, sodium?, ..., update_existing_entries?) — updates an existing food variant without deleting the food. Defaults to leaving existing diary entries unchanged.
 - copy_from_yesterday(target_date?, source_date?, meal_type?)
-- save_as_meal_template(entry_date, meal_type, meal_name, description?)
+- create_meal_template(meal_name, foods: [{food_name|food_id, variant_id?, quantity, unit}], description?) — builds a reusable meal template directly from a list of foods, no diary entries required. Use this when the user describes a recipe/combo to save.
+- save_as_meal_template(entry_date, meal_type, meal_name, description?) — promotes food entries already logged for that date/meal_type into a reusable template. Requires log_food to have been called first for that date/meal_type.
 - log_water(amount_ml, entry_date)
 - get_nutritional_summary(start_date, end_date) — returns macro breakdown for a range of dates
 - get_water_history(start_date?, end_date?)`,
@@ -734,28 +772,26 @@ Actions:
             }
 
             case 'log_food': {
-              let foodId = args.food_id;
-              const variantId = args.variant_id;
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              let foodRow: any;
-              if (!foodId) {
-                foodRow = await findFoodByExactName(userId, args.food_name);
-                if (!foodRow) {
-                  return ERRORS.VALIDATION(
-                    `Food "${args.food_name}" not found. Create it first using create_food action.`
-                  );
-                }
-                foodId = foodRow.id;
+              const resolvedFood = await resolveFoodAndVariant(userId, {
+                food_name: args.food_name,
+                food_id: args.food_id,
+                variant_id: args.variant_id,
+              });
+              if ('error' in resolvedFood) {
+                return ERRORS.VALIDATION(resolvedFood.error);
               }
+              const { foodId, foodRow } = resolvedFood;
 
-              if (!foodId) {
-                return ERRORS.VALIDATION('Food ID could not be resolved.');
-              }
-
+              // Variant + quantity matching is intentionally kept separate
+              // from resolveFoodAndVariant: it needs to consider all of the
+              // food's variants (not just the default) to find one whose
+              // unit matches the requested unit, so pass the raw
+              // args.variant_id through rather than the helper's
+              // default-variant fallback.
               const resolvedLog = await resolveFoodLogVariantAndQuantity({
                 userId,
                 foodId,
-                variantId,
+                variantId: args.variant_id,
                 foodRow,
                 quantity: args.quantity,
                 unit: args.unit,
@@ -1308,6 +1344,37 @@ Actions:
               );
             }
 
+            case 'create_meal_template': {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const resolvedFoods: any[] = [];
+              for (const item of args.foods) {
+                const resolved = await resolveFoodAndVariant(userId, {
+                  food_name: item.food_name,
+                  food_id: item.food_id,
+                  variant_id: item.variant_id,
+                });
+                if ('error' in resolved) {
+                  return ERRORS.VALIDATION(resolved.error);
+                }
+                resolvedFoods.push({
+                  food_id: resolved.foodId,
+                  variant_id: resolved.variantId,
+                  quantity: item.quantity,
+                  unit: item.unit,
+                });
+              }
+
+              const meal = await mealService.createMeal(userId, {
+                name: args.meal_name,
+                description: args.description ?? null,
+                foods: resolvedFoods,
+              });
+              const saved = await mealService.getMealById(userId, meal.id);
+              return formatConfirmation(
+                `Meal template "${meal.name}" created with ${saved.foods.length} food items.`
+              );
+            }
+
             case 'log_water': {
               await measurementRepository.insertWaterIntakeLog(
                 userId,
@@ -1369,7 +1436,10 @@ Actions:
           }
         } catch (error) {
           log('error', '[Food Tool] Error:', error);
-          if (error instanceof Error && error.message.includes('not found')) {
+          if (
+            error instanceof Error &&
+            /not found|no food entries found/i.test(error.message)
+          ) {
             return ERRORS.VALIDATION(error.message);
           }
           return ERRORS.DB_ERROR();

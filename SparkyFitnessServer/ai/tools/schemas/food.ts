@@ -404,6 +404,39 @@ const saveAsMealTemplateSchema = z
   })
   .strict();
 
+const mealTemplateFoodItemSchema = z
+  .object({
+    food_name: z.string().min(1).max(200).optional(),
+    food_id: uuidSchema.optional(),
+    variant_id: uuidSchema.optional(),
+    quantity: z.coerce.number().min(0),
+    unit: z.string().min(1).max(50),
+  })
+  .refine((d) => d.food_name || d.food_id, {
+    message: 'Each food item needs food_name or food_id.',
+  });
+
+const createMealTemplateSchema = z
+  .object({
+    action: z.literal('create_meal_template'),
+    meal_name: z
+      .string()
+      .min(1)
+      .max(200)
+      .describe('Name for the new meal template'),
+    description: z
+      .string()
+      .max(1000)
+      .optional()
+      .describe('Description for the meal template'),
+    foods: z
+      .array(mealTemplateFoodItemSchema)
+      .min(1)
+      .max(50)
+      .describe('Food items that make up the meal template'),
+  })
+  .strict();
+
 const deleteFoodSchema = z
   .object({
     action: z.literal('delete_food'),
@@ -460,6 +493,7 @@ export const manageFoodSchema = z.discriminatedUnion('action', [
   updateFoodVariantSchema,
   copyFromYesterdaySchema,
   saveAsMealTemplateSchema,
+  createMealTemplateSchema,
   logWaterSchema,
   getNutritionalSummarySchema,
   getWaterHistorySchema,
@@ -487,6 +521,7 @@ export const manageFoodInput = z.object({
       'update_food_variant',
       'copy_from_yesterday',
       'save_as_meal_template',
+      'create_meal_template',
       'log_water',
       'get_nutritional_summary',
       'get_water_history',
@@ -622,7 +657,16 @@ export const manageFoodInput = z.object({
     .string()
     .max(1000)
     .optional()
-    .describe('Description (for save_as_meal_template)'),
+    .describe('Description (for save_as_meal_template / create_meal_template)'),
+  // create_meal_template
+  foods: z
+    .array(mealTemplateFoodItemSchema)
+    .min(1)
+    .max(50)
+    .optional()
+    .describe(
+      'Food items for create_meal_template: [{food_name|food_id, variant_id?, quantity, unit}]'
+    ),
   // copy_from_yesterday
   target_date: optionalDateSchema.describe('Target date (defaults to today)'),
   source_date: optionalDateSchema.describe(
